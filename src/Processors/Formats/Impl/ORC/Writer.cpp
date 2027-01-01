@@ -471,19 +471,22 @@ public:
 
         ColumnWriter::add(column, null_map, offset, num_values, parent_null_map);
 
-        UInt64 element_offset = offsets[static_cast<ssize_t>(offset) - 1];
-        /// Both ends are indexed signed: the range of a child is empty for an empty parent array.
-        UInt64 total_elements = offsets[static_cast<ssize_t>(offset + num_values) - 1] - element_offset;
+        /// A null value can still have elements (e.g. in a null parent struct), and they must not be written.
+        for (size_t begin = 0; begin < num_values;)
+        {
+            if (null_map && null_map[begin])
+            {
+                ++begin;
+                continue;
+            }
 
-        if constexpr (is_map)
-        {
-            const auto & key_value = assert_cast<const ColumnTuple &>(array.getData());
-            addColumn(*children[0], key_value.getColumn(0), nullptr, element_offset, total_elements, nullptr);
-            addColumn(*children[1], key_value.getColumn(1), nullptr, element_offset, total_elements, nullptr);
-        }
-        else
-        {
-            addColumn(*children[0], array.getData(), nullptr, element_offset, total_elements, nullptr);
+            size_t end = null_map ? begin + 1 : num_values;
+            while (end < num_values && !null_map[end])
+                ++end;
+
+            UInt64 element_offset = offsets[static_cast<ssize_t>(offset + begin) - 1];
+            addElements(array, element_offset, offsets[offset + end - 1] - element_offset);
+            begin = end;
         }
 
         size_t count = 0;
@@ -528,6 +531,20 @@ protected:
     [[nodiscard]] size_t estimateOwnSize() const override { return length_stream.estimateSize(); }
 
 private:
+    void addElements(const ColumnArray & array, size_t offset, size_t num_elements)
+    {
+        if constexpr (is_map)
+        {
+            const auto & key_value = assert_cast<const ColumnTuple &>(array.getData());
+            addColumn(*children[0], key_value.getColumn(0), nullptr, offset, num_elements, nullptr);
+            addColumn(*children[1], key_value.getColumn(1), nullptr, offset, num_elements, nullptr);
+        }
+        else
+        {
+            addColumn(*children[0], array.getData(), nullptr, offset, num_elements, nullptr);
+        }
+    }
+
     OutputByteStream length_stream;
     IntRleEncoderV2 length_encoder;
 };
@@ -565,8 +582,14 @@ public:
 
         ColumnWriter::add(column, union_nulls, offset, num_values, parent_null_map);
 
-        VectorWithMemoryTracking<Int64> child_offset(children.size(), -1);
-        VectorWithMemoryTracking<UInt64> child_length(children.size(), 0);
+        VectorWithMemoryTracking<size_t> child_offset(children.size(), 0);
+        VectorWithMemoryTracking<size_t> child_length(children.size(), 0);
+        auto add_child_values = [&](size_t tag)
+        {
+            if (child_length[tag])
+                addColumn(*children[tag], variant.getVariantByGlobalDiscriminator(tag), nullptr, child_offset[tag], child_length[tag], nullptr);
+        };
+
         size_t count = 0;
         for (size_t i = 0; i < num_values; ++i)
         {
@@ -576,17 +599,21 @@ public:
             auto tag = variant.globalDiscriminatorAt(row);
             if (tag >= children.size())
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "Invalid union tag {} for union with {} children", static_cast<UInt32>(tag), children.size());
-            if (child_offset[tag] == -1)
-                child_offset[tag] = static_cast<Int64>(variant.offsetAt(row));
+            /// The values of each branch are consecutive in its column, except for the skipped values of null rows.
+            size_t value_offset = variant.offsetAt(row);
+            if (value_offset != child_offset[tag] + child_length[tag])
+            {
+                add_child_values(tag);
+                child_offset[tag] = value_offset;
+                child_length[tag] = 0;
+            }
             ++child_length[tag];
             tag_encoder.write(static_cast<char>(tag));
             ++count;
         }
 
-        /// The values of each branch are consecutive in its column.
         for (size_t i = 0; i < children.size(); ++i)
-            if (child_length[i])
-                addColumn(*children[i], variant.getVariantByGlobalDiscriminator(i), nullptr, static_cast<size_t>(child_offset[i]), child_length[i], nullptr);
+            add_child_values(i);
 
         index_statistics.increase(count);
         if (count < num_values)
